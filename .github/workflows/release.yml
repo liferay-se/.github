@@ -1,0 +1,193 @@
+# Reusable release workflow for the liferay-se shared repositories
+# (liferay-ai, liferay-base, liferay-clay, liferay-csat, liferay-events,
+# liferay-forums, liferay-inbox, liferay-mfa, liferay-search).
+#
+# Each repository calls it from .github/workflows/release.yml when a v* tag is
+# pushed. It builds the workspace, writes release.json (what the repository
+# provides) and publishes a GitHub release with:
+#
+#   release.json                  the manifest the provisioner and link check read
+#   <name>-source.zip             each site initializer, as source (applied over REST)
+#   <client extension>.zip        each built client extension (convenience)
+#   <module>.jar                  each built module (convenience only)
+#
+# Modules are consumed as SOURCE at the tag: PaaS CI compiles them against the
+# accelerator's DXP version, so the jars here are not what gets deployed.
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        default: "17"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build
+        run: ./gradlew build --no-daemon
+
+      - name: Write release.json
+        # The script is inlined (a copy of scripts/release_manifest.py) so the
+        # run needs no token to read the private .github repository.
+        run: |
+          cat > /tmp/release_manifest.py <<'PY'
+          #!/usr/bin/env python3
+          """Write release.json for a liferay-se shared repository.
+
+          Lists what the repository provides, so the provisioner and the link check can
+          look components up by name instead of by file name:
+
+            python3 release_manifest.py <tag> > release.json
+
+          Run from the repository root (a Liferay workspace).
+          """
+
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+
+          def client_extension_types(yaml_path):
+              """Types declared in a client-extension.yaml (minimal reader: no PyYAML)."""
+              types = []
+              for line in open(yaml_path, encoding="utf-8"):
+                  match = re.match(r"^\s+type:\s*(\S+)\s*$", line)
+                  if match:
+                      types.append(match.group(1))
+              return sorted(set(types))
+
+
+          def kind_of(types):
+              if "siteInitializer" in types:
+                  return "siteInitializer"
+              if "batch" in types:
+                  return "batch"
+              frontend = {"globalCSS", "globalJS", "jsImportMapsEntry", "themeCSS",
+                          "themeFavicon", "themeSpritemap", "customElement", "iframe",
+                          "fdsCellRenderer", "fdsFilter", "staticContent", "editorConfigContributor"}
+              if frontend & set(types):
+                  return "frontend"
+              return "other"
+
+
+          def main():
+              if len(sys.argv) != 2:
+                  sys.exit("usage: release_manifest.py <tag>")
+              tag = sys.argv[1]
+
+              product = None
+              if os.path.exists("gradle.properties"):
+                  for line in open("gradle.properties", encoding="utf-8"):
+                      match = re.match(r"^\s*liferay\.workspace\.product\s*=\s*(\S+)", line)
+                      if match:
+                          product = match.group(1)
+
+              components = []
+
+              if os.path.isdir("client-extensions"):
+                  for name in sorted(os.listdir("client-extensions")):
+                      yaml_path = os.path.join("client-extensions", name, "client-extension.yaml")
+                      if not os.path.isfile(yaml_path):
+                          continue
+                      types = client_extension_types(yaml_path)
+                      is_microservice = os.path.isdir(
+                          os.path.join("client-extensions", name, "src", "main", "java"))
+                      components.append({
+                          "name": name,
+                          "kind": "microservice" if is_microservice else kind_of(types),
+                          "path": "client-extensions/" + name,
+                          "types": types,
+                      })
+
+              if os.path.isdir("modules"):
+                  for name in sorted(os.listdir("modules")):
+                      if os.path.isfile(os.path.join("modules", name, "bnd.bnd")):
+                          components.append({
+                              "name": name,
+                              "kind": "module",
+                              "path": "modules/" + name,
+                              # Option 1: modules are consumed as source at this tag and
+                              # compiled by PaaS CI against the accelerator's DXP version.
+                              "consumedAs": "source",
+                          })
+
+              commit = subprocess.run(
+                  ["git", "rev-parse", "HEAD"], capture_output=True, text=True,
+                  check=True).stdout.strip()
+
+              json.dump({
+                  "schema": 1,
+                  "repository": os.environ.get("GITHUB_REPOSITORY", os.path.basename(os.getcwd())),
+                  "tag": tag,
+                  "commit": commit,
+                  "builtWith": product,
+                  "components": components,
+              }, sys.stdout, indent=2)
+              sys.stdout.write("\n")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          python3 /tmp/release_manifest.py "${GITHUB_REF_NAME}" > release.json
+          cat release.json
+
+      - name: Collect assets
+        run: |
+          mkdir -p assets
+          python3 - <<'PY'
+          import json, os, shutil, zipfile
+          manifest = json.load(open("release.json"))
+          skip = {"build", "dist", "node_modules", ".gradle"}
+          for c in manifest["components"]:
+              path = c["path"]
+              if c["kind"] == "siteInitializer":
+                  target = os.path.join("assets", c["name"] + "-source.zip")
+                  with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
+                      for base, dirs, files in os.walk(path):
+                          dirs[:] = [d for d in dirs if d not in skip]
+                          for f in files:
+                              full = os.path.join(base, f)
+                              z.write(full, os.path.relpath(full, os.path.dirname(path)))
+              elif c["kind"] == "module":
+                  libs = os.path.join(path, "build", "libs")
+                  for f in sorted(os.listdir(libs)) if os.path.isdir(libs) else []:
+                      if f.endswith(".jar") and not f.endswith(("-sources.jar", "-javadoc.jar")):
+                          shutil.copy(os.path.join(libs, f), "assets")
+              else:
+                  dist = os.path.join(path, "dist")
+                  for f in sorted(os.listdir(dist)) if os.path.isdir(dist) else []:
+                      if f.endswith(".zip"):
+                          shutil.copy(os.path.join(dist, f), "assets")
+          PY
+          ls -la assets
+
+      - name: Publish the release
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --title "${GITHUB_REF_NAME}" \
+            --verify-tag \
+            release.json assets/*
+        env:
+          GH_TOKEN: ${{ github.token }}

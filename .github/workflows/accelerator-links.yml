@@ -1,0 +1,43 @@
+# Reusable link check for the liferay-se accelerators.
+#
+# Finds every symlink the accelerator tracks (at any depth) that points into a
+# sibling liferay-se repository, and checks that the sibling calls the release
+# workflow, has a release, and contains the linked path at that release. The
+# result goes to the job summary.
+#
+# Reading the sibling repositories needs a token with read access to them
+# (the run's own GITHUB_TOKEN can only read the accelerator).
+name: Accelerator links
+
+on:
+  workflow_call:
+    inputs:
+      fail:
+        default: false
+        description: Fail the job when a link has a problem (otherwise report only)
+        type: boolean
+    secrets:
+      read-token:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  links:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check links into liferay-se repositories
+        run: |
+          curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY_OWNER}/.github/contents/scripts/check_links.py" \
+            -o /tmp/check_links.py
+          python3 /tmp/check_links.py --owner "${GITHUB_REPOSITORY_OWNER}" ${FAIL_FLAG}
+        env:
+          FAIL_FLAG: ${{ inputs.fail && '--fail' || '' }}
+          GH_TOKEN: ${{ secrets.read-token }}
